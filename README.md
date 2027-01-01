@@ -1,22 +1,3 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/yuri-infra/qwen-32k-longctx-train/main/assets/hero-dark.svg?v=5">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/yuri-infra/qwen-32k-longctx-train/main/assets/hero-light.svg?v=5">
-  <img alt="qwen-32k-longctx-train — GPU Systems Lab 03" src="https://raw.githubusercontent.com/yuri-infra/qwen-32k-longctx-train/main/assets/hero-light.svg?v=5" width="100%">
-</picture>
-
-<p align="center">
-  <a href="https://yuri-infra.github.io/#longctx"><strong>⚡ Live Simulator ↗</strong></a> &nbsp;·&nbsp;
-  <a href="#system-architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
-  <a href="benchmarks/local_training_benchmark_report.md"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
-  <a href="tests/test_training_all.py"><strong>Tests (8/8)</strong></a> &nbsp;·&nbsp;
-  <a href="long_ctx_train/ring_attention.py"><strong>ZigZag Ring</strong></a> &nbsp;·&nbsp;
-  <a href="https://github.com/yuri-infra"><strong>← Profile</strong></a>
-</p>
-
-<p align="center">
-  <code>ZigZag Ring P2P</code> &nbsp;<code>Zero-Atomic Triton FA2</code> &nbsp;<code>Intra-Layer SAC</code> &nbsp;<code>152K Chunked CE</code> &nbsp;<code>Pinned DMA</code> &nbsp;<code>HybridCPUAdamW</code>
-</p>
-
 # qwen-32k-longctx-train · 长上下文大模型训练与分布式 ZigZag 环形注意力引擎
 
 本工程加载本地真实预训练 **`Qwen/Qwen2.5-0.5B-Instruct`**（`494.0M` 参数，`24` 层，`Hidden=896`，`Inter=4864`，GQA `14Q/2KV`，`Vocab=151,936`，`BF16`），在单张 **RTX 5060 Laptop GPU（7.93 GB GDDR7）** 上完整构建并实测了 **自定义 Triton GQA FlashAttention-2 前反向算子**、**`torch.distributed` 多进程 ZigZag 负载均衡 Ring Attention**、**层内细粒度选择性激活重计算（SAC）**、**槽位安全锁页内存池与双缓冲跨层异步卸载预取**、**大词表原地 `addmm_` 全序列流式分块交叉熵** 以及 **主机内存 FP32 主权重混合精度优化器（`HybridCPUAdamW`）**。
@@ -81,17 +62,4 @@ python3 -W default benchmarks/bench_training_e2e.py
    - 在全部 24 层激活 100% 被反向求导真实消费的路径上（由 `test_03` 清零锁页缓冲篡改实验核实），`B=4, S=2048`（单步往返传输 `672.0 MB`，纯 PCIe 裸耗时 `52.47 ms`）5 轮配对三元组 ABA 实测从同流串行 `1225.64 ms` 降至双流异步预取 **`1170.31 ms`**（节省 **`55.33 ms`**，基本掩盖物理 PCIe 往返延迟）。
 4. **单张 8GB 显卡连续 2 步稳态训练闭环（`Fwd + Full-Seq Loss + Bwd + 常驻优化器 Step 2`）容量阶梯**：
    - 探针强制连续运行 2 个完整训练步（Step 1 完成优化器动量分配，Step 2 检验优化器状态常驻显存下的真实稳态峰值；例如 `SeqLen = 2,048` 无优化器前反向峰值为 `6519 MB`，叠加标准 GPU `AdamW` 常驻动量 `~1.88 GB` 后在 Step 2 超出 8GB 触发 OOM）：
-   - 标准 PyTorch 基线（`SDPA + 全词表 CE + 标准 GPU AdamW`）：稳态最大 **`1,024` tokens**（`1.0x`）；
-   - 流式损失 + 主机主权重优化器（`SDPA + 分块 CE + HybridCPUAdamW`）：稳态最大 **`4,096` tokens**（`4.0x`）；
-   - 纯 GPU 选择性重算（`Triton Flash2 + SAC + 分块 CE + HybridCPUAdamW`）：稳态最大 **`24,576` tokens**（`24.0x`）；
-   - 混合异步卸载全状态（`Triton Flash2 + 双缓冲异步卸载预取 + 分块 CE + HybridCPUAdamW`）：稳态最大 **`32,768` tokens**（跑满 `Qwen2.5` 完整原生 `32K` 上下文窗口，实现 **`32.0x`** 稳态上下文拓展）。
-5. **真实多进程（`mp.spawn`）ZigZag 对称负载均衡 Ring Attention**：
-   - 基于 `torch.distributed.batch_isend_irecv` 在独立子进程间沿环路异步传递 `(K, V, dK, dV)` 并以 FP32 在线合并 `LSE`（`gloo` 异步线程强引用保活主机锁页接收缓冲至 H2D 事件完成）；`world_size=2`、GQA `14Q/2KV` 下与单进程全局 FlashAttention 反向梯度最大绝对误差为 **`8.58e-06`**。
-   - 在 `P=4, S=4096` 下，ZigZag 首尾对称分片 `(c_r, c_{2P-1-r})` 将各 Rank 有效因果计算对数的最大/最小比值从顺序切分的 `6.99x` 收敛至严格 **`1.00x`**。
-
----
-
-## 4. 工程边界与客观权衡
-
-- **纯 GPU `SAC` 与异步 CPU `Offload` 的切换准则**：在单卡显存可容纳紧凑注意力激活的区间（本机 `S <= 24,576`），纯 GPU `sac_triton_flash` 无跨 PCIe 传输且重算比例低，吞吐高于卸载模式；当序列增至 `32,768` 超出纯 GPU 容量时，`AdaptiveHybridMemoryPlanner` 按需将驻留时间最长的浅层切换至双缓冲异步卸载，以掩盖后残余传输与局部重算开销换取单卡大上下文可训性。
-- **`HybridCPUAdamW` 的单卡取舍**：将 `12 Bytes/param`（对 `494.0M` 参数共 `5.52 GB`）的 FP32 主权重与一二阶动量置于主机常规内存，配合单块可复用 `64 MB` `pin_memory=True` 暂存区在 `opt_stream` 上流式搬运梯度（兼容连续与非连续参数视图），兼顾了 GPU 零静态优化器显存占用与 WSL2/WDDM 锁页内存配额限制，但每步末尾存在 CPU 侧向量化更新开销；多卡场景下可切换为 ZeRO-1/2 将优化器状态分片驻留于各卡 HBM。
+   - 标准 PyTorch 基线（`SDPA + 全词表 CE + 标准 GPU AdamW`）：稳态
